@@ -1,0 +1,659 @@
+# 保存到默认分支的 .github/workflows/macos-1x.yml
+# 只在手动点击 Run workflow 后运行。无需上传 RustDesk 源码或个人凭据。
+# 内置基于 1.5.5 的补丁。需要升级补丁时，提交 macos-1x-版本号.patch 到仓库根目录。
+name: RustDesk macOS 1x
+run-name: "RustDesk ${{ inputs.version }} · ${{ inputs.check_only && '仅检查' || 'Apple Silicon' }}"
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "官方稳定版版本号，例如 1.5.5。latest 自动选择最新稳定版"
+        required: true
+        default: latest
+        type: string
+      check_only:
+        description: "只检查补丁和构建配置，不启动 macOS 编译"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: 检查版本与补丁
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.patch.outputs.tag }}
+      sha: ${{ steps.patch.outputs.sha }}
+      flutter: ${{ steps.patch.outputs.flutter }}
+      rust: ${{ steps.patch.outputs.rust }}
+      vcpkg: ${{ steps.patch.outputs.vcpkg }}
+      expand: ${{ steps.patch.outputs.expand }}
+      frb: ${{ steps.patch.outputs.frb }}
+      bridge_rust: ${{ steps.patch.outputs.bridge_rust }}
+      floor: ${{ steps.patch.outputs.floor }}
+      flutter_patch: ${{ steps.patch.outputs.flutter_patch }}
+    steps:
+      - name: 读取可选的新版补丁
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          path: config
+          persist-credentials: false
+      - name: 解析正式版，检查补丁并生成对应版本的完整补丁
+        id: patch
+        shell: bash
+        env:
+          # 逐行编码以保留 Git 补丁内的缩进、空行与行末空格。
+          PATCH_LINES: |
+            [
+              "diff --git a/src/platform/macos.mm b/src/platform/macos.mm",
+              "index ae5a3f0888c3b770c843c5a66b50bcd513b7d107..34e2bcb65d571af827a5638f74b1154fb0d6c17c 100644",
+              "--- a/src/platform/macos.mm",
+              "+++ b/src/platform/macos.mm",
+              "@@ -141,6 +141,7 @@ size_t bitDepth(CGDisplayModeRef mode) {",
+              "     // https://stackoverflow.com/questions/8210824/how-to-avoid-cgdisplaymodecopypixelencoding-to-get-bpp",
+              "     // https://github.com/libsdl-org/SDL/pull/6628",
+              " \tCFStringRef pixelEncoding = CGDisplayModeCopyPixelEncoding(mode);\t",
+              "+    if (!pixelEncoding) return 0;",
+              "     // my numerical representation for kIO16BitFloatPixels and kIO32bitFloatPixels\t",
+              "     // are made up and possibly non-sensical\t",
+              "     if (kCFCompareEqualTo == CFStringCompare(pixelEncoding, CFSTR(kIO32BitFloatPixels), kCFCompareCaseInsensitive)) {\t",
+              "@@ -168,6 +169,42 @@ static bool isHiDPIMode(CGDisplayModeRef mode) {",
+              "     return CGDisplayModeGetPixelWidth(mode) > CGDisplayModeGetWidth(mode);",
+              " }",
+              " ",
+              "+static bool isOneX(CGDisplayModeRef mode) {",
+              "+    return CGDisplayModeGetWidth(mode) == CGDisplayModeGetPixelWidth(mode) &&",
+              "+           CGDisplayModeGetHeight(mode) == CGDisplayModeGetPixelHeight(mode);",
+              "+}",
+              "+",
+              "+static bool usableOneX(CGDisplayModeRef mode) {",
+              "+    return isOneX(mode) && CGDisplayModeIsUsableForDesktopGUI(mode) &&",
+              "+           CGDisplayModeGetWidth(mode) > 0 && CGDisplayModeGetHeight(mode) > 0;",
+              "+}",
+              "+",
+              "+// The array owns the returned mode. Exact size wins, then nearest relative",
+              "+// dimensions. Break ties by preserving the current refresh rate and depth.",
+              "+static CGDisplayModeRef chooseOneX(CFArrayRef modes, CGDisplayModeRef current,",
+              "+                                   size_t width, size_t height) {",
+              "+    CGDisplayModeRef best = nullptr;",
+              "+    double bestDistance = 0;",
+              "+    int bestTie = 0;",
+              "+    const double hz = CGDisplayModeGetRefreshRate(current);",
+              "+    const auto depth = bitDepth(current);",
+              "+    for (CFIndex i = 0; i < CFArrayGetCount(modes); ++i) {",
+              "+        auto mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);",
+              "+        if (!usableOneX(mode)) continue;",
+              "+        double dx = double(CGDisplayModeGetWidth(mode)) / width - 1;",
+              "+        double dy = double(CGDisplayModeGetHeight(mode)) / height - 1;",
+              "+        double distance = dx * dx + dy * dy;",
+              "+        if (best && distance > bestDistance) continue;",
+              "+        int tie = 2 * (CGDisplayModeGetRefreshRate(mode) == hz) + (bitDepth(mode) == depth);",
+              "+        if (!best || distance < bestDistance || tie > bestTie) {",
+              "+            best = mode;",
+              "+            bestDistance = distance;",
+              "+            bestTie = tie;",
+              "+        }",
+              "+    }",
+              "+    return best;",
+              "+}",
+              "+",
+              " CFArrayRef getAllModes(CGDirectDisplayID display) {",
+              "     // Create options dictionary to include HiDPI modes",
+              "     CFMutableDictionaryRef options = CFDictionaryCreateMutable(",
+              "@@ -193,21 +230,15 @@ CFArrayRef getAllModes(CGDirectDisplayID display) {",
+              " }",
+              " ",
+              " extern \"C\" bool MacGetModes(CGDirectDisplayID display, uint32_t *widths, uint32_t *heights, bool *hidpis, uint32_t max, uint32_t *numModes) {",
+              "-    CGDisplayModeRef currentMode = CGDisplayCopyDisplayMode(display);",
+              "-    if (currentMode == NULL) {",
+              "-        return false;",
+              "-    }",
+              "     CFArrayRef allModes = getAllModes(display);",
+              "     if (allModes == NULL) {",
+              "-        CGDisplayModeRelease(currentMode);",
+              "         return false;",
+              "     }",
+              "     uint32_t allModeCount = CFArrayGetCount(allModes);",
+              "     uint32_t realNum = 0;",
+              "     for (uint32_t i = 0; i < allModeCount && realNum < max; i++) {",
+              "         CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(allModes, i);",
+              "-        if (CGDisplayModeGetRefreshRate(currentMode) == CGDisplayModeGetRefreshRate(mode) &&",
+              "-            bitDepth(currentMode) == bitDepth(mode)) {",
+              "+        if (usableOneX(mode)) {",
+              "             widths[realNum] = (uint32_t)CGDisplayModeGetWidth(mode);",
+              "             heights[realNum] = (uint32_t)CGDisplayModeGetHeight(mode);",
+              "             hidpis[realNum] = isHiDPIMode(mode);",
+              "@@ -215,7 +246,6 @@ CFArrayRef getAllModes(CGDirectDisplayID display) {",
+              "         }",
+              "     }",
+              "     *numModes = realNum;",
+              "-    CGDisplayModeRelease(currentMode);",
+              "     CFRelease(allModes);",
+              "     return true;",
+              " }",
+              "@@ -240,6 +270,7 @@ static bool setDisplayToMode(CGDirectDisplayID display, CGDisplayModeRef mode) {",
+              "     }",
+              "     rc = CGConfigureDisplayWithDisplayMode(config, display, mode, NULL);",
+              "     if (rc != kCGErrorSuccess) {",
+              "+        CGCancelDisplayConfiguration(config);",
+              "         return false;",
+              "     }",
+              "     rc = CGCompleteDisplayConfiguration(config, kCGConfigureForSession);",
+              "@@ -377,6 +408,57 @@ static CGDirectDisplayID FindDisplayIdByUUID(const std::string& targetUuid) {",
+              "     return kCGNullDirectDisplay;",
+              " }",
+              " ",
+              "+// Retain the original mode once, even if several peers change the same screen.",
+              "+static std::mutex g_remoteModeLock;",
+              "+static std::map<std::string, CGDisplayModeRef> g_originalModes;",
+              "+",
+              "+extern \"C\" bool MacSetRemoteOneX(CGDirectDisplayID display, int32_t width, int32_t height) {",
+              "+    std::lock_guard<std::mutex> lock(g_remoteModeLock);",
+              "+    if (!CGDisplayIsActive(display) || CGDisplayIsInMirrorSet(display)) return false;",
+              "+    auto current = CGDisplayCopyDisplayMode(display);",
+              "+    if (!current) return false;",
+              "+    // Only the login hook passes (0, 0), meaning keep the current logical size.",
+              "+    if (!width && !height) {",
+              "+        width = CGDisplayModeGetWidth(current);",
+              "+        height = CGDisplayModeGetHeight(current);",
+              "+    }",
+              "+    auto modes = getAllModes(display);",
+              "+    auto target = modes && width > 0 && height > 0 ? chooseOneX(modes, current, width, height) : nullptr;",
+              "+    bool ok = target && isOneX(current) &&",
+              "+              CGDisplayModeGetWidth(current) == CGDisplayModeGetWidth(target) &&",
+              "+              CGDisplayModeGetHeight(current) == CGDisplayModeGetHeight(target);",
+              "+    if (target && !ok) {",
+              "+        auto uuid = GetDisplayUUID(display);",
+              "+        ok = !uuid.empty() && setDisplayToMode(display, target);",
+              "+        if (ok && g_originalModes.emplace(uuid, current).second) current = nullptr;",
+              "+    }",
+              "+    if (modes) CFRelease(modes);",
+              "+    if (current) CGDisplayModeRelease(current);",
+              "+    return ok;",
+              "+}",
+              "+",
+              "+extern \"C\" void MacBeginOneX() {",
+              "+    CGDirectDisplayID ids[32];",
+              "+    uint32_t count = 0;",
+              "+    if (CGGetActiveDisplayList(32, ids, &count) != kCGErrorSuccess) return;",
+              "+    for (uint32_t i = 0; i < count; ++i) {",
+              "+        if (!CGDisplayIsInMirrorSet(ids[i]) && !MacSetRemoteOneX(ids[i], 0, 0))",
+              "+            NSLog(@\"RustDesk: no usable 1x mode or switch failed for display %u\", ids[i]);",
+              "+    }",
+              "+}",
+              "+",
+              "+extern \"C\" void MacEndOneX() {",
+              "+    std::lock_guard<std::mutex> lock(g_remoteModeLock);",
+              "+    for (const auto &[uuid, original] : g_originalModes) {",
+              "+        auto display = FindDisplayIdByUUID(uuid);",
+              "+        if (display && CGDisplayIsActive(display) && !CGDisplayIsInMirrorSet(display) &&",
+              "+            !setDisplayToMode(display, original))",
+              "+            NSLog(@\"RustDesk: could not restore display %u\", display);",
+              "+        CGDisplayModeRelease(original);",
+              "+    }",
+              "+    g_originalModes.clear();",
+              "+}",
+              "+",
+              " // Helper function to restore gamma values for all displays in g_originalGammas.",
+              " // Returns true if all displays were restored successfully, false if any failed.",
+              " // Note: This function does NOT clear g_originalGammas - caller should do that if needed.",
+              "diff --git a/src/platform/macos.rs b/src/platform/macos.rs",
+              "index 9ba3bd441986ed14f733cf1e77c6c36c1aeb9c15..085b3f105808982b6374148058f69ae025617f5f 100644",
+              "--- a/src/platform/macos.rs",
+              "+++ b/src/platform/macos.rs",
+              "@@ -132,6 +132,9 @@ extern \"C\" {",
+              "     fn majorVersion() -> u32;",
+              "     fn MacGetMode(display: u32, width: *mut u32, height: *mut u32) -> BOOL;",
+              "     fn MacSetMode(display: u32, width: u32, height: u32, tryHiDPI: bool) -> BOOL;",
+              "+    fn MacBeginOneX();",
+              "+    fn MacSetRemoteOneX(display: u32, width: i32, height: i32) -> bool;",
+              "+    fn MacEndOneX();",
+              "     fn CGWarpMouseCursorPosition(newCursorPosition: CGPoint) -> CGError;",
+              "     fn CGAssociateMouseAndMouseCursorPosition(connected: BooleanT) -> CGError;",
+              " }",
+              "@@ -1993,17 +1996,24 @@ pub fn handle_application_should_open_untitled_file() {",
+              "     }",
+              " }",
+              " ",
+              "-/// Get all resolutions of the display. The resolutions are:",
+              "-/// 1. Sorted by width and height in descending order, with duplicates removed.",
+              "-/// 2. Filtered out if the width is less than 800 (800x600) if there are too many (e.g., >15).",
+              "-/// 3. Contain HiDPI resolutions and the real resolutions.",
+              "-///",
+              "-/// We don't need to distinguish between HiDPI and real resolutions.",
+              "-/// When the controlling side changes the resolution, it will call `change_resolution_directly()`.",
+              "-/// `change_resolution_directly()` will try to use the HiDPI resolution first.",
+              "-/// This is how teamviewer does it for now.",
+              "-///",
+              "-/// If we need to distinguish HiDPI and real resolutions, we can add a flag to the `Resolution` struct.",
+              "+pub(crate) fn begin_one_x() {",
+              "+    unsafe { MacBeginOneX() }",
+              "+}",
+              "+",
+              "+pub(crate) fn end_one_x() {",
+              "+    unsafe { MacEndOneX() }",
+              "+}",
+              "+",
+              "+pub(crate) fn set_remote_one_x(name: &str, width: i32, height: i32) -> ResultType<()> {",
+              "+    let display = name.parse::<u32>().map_err(|e| anyhow!(e))?;",
+              "+    if width > 0 && height > 0 && unsafe { MacSetRemoteOneX(display, width, height) } {",
+              "+        Ok(())",
+              "+    } else {",
+              "+        bail!(\"No suitable 1x mode or display switch failed\");",
+              "+    }",
+              "+}",
+              "+",
+              "+/// Offer only desktop-usable 1x modes to remote controllers.",
+              " pub fn resolutions(name: &str) -> Vec<Resolution> {",
+              "     let mut v = vec![];",
+              "     if let Ok(display) = name.parse::<u32>() {",
+              "diff --git a/src/server/connection.rs b/src/server/connection.rs",
+              "index d095d017a2436de080499acb28a111681b6c0d29..52ec9e05f6eb111457dd623b9c53e6ae60a2d3d9 100644",
+              "--- a/src/server/connection.rs",
+              "+++ b/src/server/connection.rs",
+              "@@ -187,6 +187,10 @@ async fn login_deadline(authorized: bool, started: Instant) {",
+              "     time::sleep_until(started + LOGIN_GRACE).await",
+              " }",
+              " ",
+              "+// A reconnect must not start its mode change midway through last-peer cleanup.",
+              "+#[cfg(target_os = \"macos\")]",
+              "+static MAC_DISPLAY_SESSION: Mutex<()> = Mutex::new(());",
+              "+",
+              " lazy_static::lazy_static! {",
+              "     // Connections between accept and authorization, oldest first; see admit_unauthorized.",
+              "     static ref UNAUTHORIZED_CONNS: Mutex<Vec<(i32, IpAddr, Arc<UnauthorizedShared>)>> = Default::default();",
+              "@@ -2263,6 +2267,14 @@ impl Connection<'_> {",
+              " ",
+              "             try_activate_screen();",
+              " ",
+              "+            // Match the existing permission check for remote resolution changes.",
+              "+            // Switch before collecting display sizes, scales and cursor mapping.",
+              "+            #[cfg(target_os = \"macos\")]",
+              "+            if self.is_remote() && self.keyboard {",
+              "+                let _guard = MAC_DISPLAY_SESSION.lock().unwrap();",
+              "+                crate::platform::begin_one_x();",
+              "+            }",
+              "+",
+              "             let displays_on_login = match select_screen_msg {",
+              "                 Some(msg_out) => {",
+              "                     super::display_service::update_get_sync_displays_on_login_with_msg(",
+              "@@ -5033,9 +5045,13 @@ impl Connection<'_> {",
+              "                             (r.width, r.height),",
+              "                         );",
+              "                     }",
+              "-                    if let Err(e) =",
+              "-                        crate::platform::change_resolution(&name, r.width as _, r.height as _)",
+              "-                    {",
+              "+                    // Matching logical sizes can still require a scale change on macOS.",
+              "+                    #[cfg(target_os = \"macos\")]",
+              "+                    let result = crate::platform::set_remote_one_x(&name, r.width, r.height);",
+              "+                    #[cfg(not(target_os = \"macos\"))]",
+              "+                    let result =",
+              "+                        crate::platform::change_resolution(&name, r.width as _, r.height as _);",
+              "+                    if let Err(e) = result {",
+              "                         log::error!(",
+              "                             \"Failed to change resolution '{}' to ({},{}): {:?}\",",
+              "                             &name,",
+              "@@ -7329,6 +7345,8 @@ mod raii {",
+              "             // Clear per-connection state to avoid stale behavior if conn ids are reused.",
+              "             #[cfg(not(any(target_os = \"android\", target_os = \"ios\")))]",
+              "             clear_relative_mouse_active(self.0);",
+              "+            #[cfg(target_os = \"macos\")]",
+              "+            let _guard = MAC_DISPLAY_SESSION.lock().unwrap();",
+              "             AUTHED_CONNS.lock().unwrap().retain(|c| c.conn_id != self.0);",
+              "             let remote_count = AUTHED_CONNS",
+              "                 .lock()",
+              "@@ -7350,6 +7368,8 @@ mod raii {",
+              "                     wayland::try_close_portal_session();",
+              "                 }",
+              "             }",
+              "+            #[cfg(target_os = \"macos\")]",
+              "+            drop(_guard);",
+              "             Self::check_wake_lock();",
+              "             #[cfg(not(any(target_os = \"android\", target_os = \"ios\")))]",
+              "             {",
+              "diff --git a/src/server/display_service.rs b/src/server/display_service.rs",
+              "index 120f7445af5f326cf266f08b5a8e884a575470eb..887c7e3ede6647fb3942ba25117cbf9793d4ce3e 100644",
+              "--- a/src/server/display_service.rs",
+              "+++ b/src/server/display_service.rs",
+              "@@ -589,6 +589,10 @@ pub fn set_last_changed_resolution(display_name: &str, original: (i32, i32), cha",
+              " #[inline]",
+              " #[cfg(not(any(target_os = \"android\", target_os = \"ios\")))]",
+              " pub fn restore_resolutions() {",
+              "+    // Replay the original native mode once, even if its logical size never changed.",
+              "+    #[cfg(target_os = \"macos\")]",
+              "+    crate::platform::end_one_x();",
+              "+    #[cfg(not(target_os = \"macos\"))]",
+              "     for (name, res) in CHANGED_RESOLUTIONS.read().unwrap().iter() {",
+              "         let (w, h) = res.original;",
+              "         log::info!(\"Restore resolution of display '{}' to ({}, {})\", name, w, h);"
+            ]
+          REQUESTED: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess, sys, urllib.request
+          from pathlib import Path
+
+          remote = "https://github.com/rustdesk/rustdesk.git"
+          release_url = "https://api.github.com/repos/rustdesk/rustdesk/releases/latest"
+          pinned = "c8fcee54fa301850cbe22190e0c2dc38ba4f67bf"
+          report = Path("patch-report").resolve()
+          report.mkdir(exist_ok=True)
+          src = Path("upstream")
+          source_patch = report / "requested.patch"
+          logfile = report / "check.log"
+
+          def note(s):
+              print(s, flush=True)
+              for p in [report / "summary.md", Path(os.environ["GITHUB_STEP_SUMMARY"])]:
+                  with p.open("a") as f:
+                      print(s, end="\n\n", file=f)
+
+          def run(*args, required=True, save=None):
+              p = subprocess.run(["git", "-C", str(src), *args], capture_output=True)
+              with logfile.open("ab") as f:
+                  f.write(("$ git " + " ".join(args) + "\n").encode())
+                  f.write(p.stderr)
+                  if not save:
+                      f.write(p.stdout)
+              if save:
+                  save.write_bytes(p.stdout)
+              if required and p.returncode:
+                  raise ValueError("Git 未能完成 " + args[0] + "，请查看 patch-report 中的 check.log")
+              return p
+
+          def as_version(s):
+              if not re.fullmatch(r"[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}", s):
+                  raise ValueError("请输入 latest 或三段式正式版本号，例如 1.5.5")
+              return tuple(map(int, s.split(".")))
+
+          def resolve():
+              version = os.environ["REQUESTED"].strip()
+              if version.lower() == "latest":
+                  req = urllib.request.Request(release_url, headers={"Accept":"application/vnd.github+json"})
+                  token = os.environ.get("GH_TOKEN")
+                  if token:
+                      req.add_header("Authorization", "Bearer " + token)
+                  with urllib.request.urlopen(req, timeout=30) as res:
+                      data = json.load(res)
+                  if data.get("prerelease") or data.get("draft"):
+                      raise ValueError("未找到正式发布版本，请指定版本号重试")
+                  version = data["tag_name"]
+              as_version(version)
+              return version
+
+          def fetch(version):
+              ref = "refs/tags/" + version
+              run("fetch", "--quiet", "--no-tags", "--depth=1", remote, ref)
+              sha = run("rev-parse", "FETCH_HEAD^{commit}").stdout.decode().strip()
+              if not re.fullmatch("[0-9a-f]{40}", sha) or (version == "1.5.5" and sha != pinned):
+                  raise ValueError("官方标签与预期提交不符")
+              return sha
+
+          def choose_patch(version):
+              # Optional rebased patches at the repository root continue to work for later tags.
+              choices = {}
+              for file in Path("config").glob("macos-1x-*.patch"):
+                  match = re.fullmatch(r"macos-1x-([0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5})\.patch", file.name)
+                  if match and not file.is_symlink() and file.is_file():
+                      value = match.group(1)
+                      if as_version("1.5.5") <= as_version(value) <= as_version(version):
+                          choices[value] = file
+              if choices:
+                  base = max(choices, key=as_version)
+                  source_patch.write_bytes(choices[base].read_bytes())
+                  return base, choices[base].name
+              source_patch.write_text("\n".join(BUILTIN) + "\n")
+              return "1.5.5", "内置补丁"
+
+          def apply_patch(tag, sha, base):
+              args = ["--index", "--whitespace=error", str(source_patch)]
+              if run("apply", "--check", *args, required=False).returncode == 0:
+                  run("apply", *args)
+                  method = "直接应用"
+              else:
+                  note("补丁上下文已改变，正在读取原版文件并尝试 Git 三方合并。")
+                  original = fetch(base)
+                  run("diff", original, sha, "--", "src/platform/macos.mm", "src/platform/macos.rs",
+                      "src/server/connection.rs", "src/server/display_service.rs",
+                      save=report / "upstream-changes.diff")
+                  merged = run("apply", "--3way", *args, required=False)
+                  if merged.returncode or run("ls-files", "-u").stdout:
+                      run("diff", "--cc", save=report / "conflicts.diff")
+                      raise ValueError("补丁有冲突，已停止。下载 patch-report 用于适配新版本。")
+                  method = "三方合并"
+              run("diff", "--cached", "--check")
+              files = run("diff", "--cached", "--name-only", "HEAD").stdout.decode().splitlines()
+              if not files or any(not f.startswith(("src/platform/", "src/server/")) for f in files):
+                  raise ValueError("补丁为空或修改范围超出了显示相关源码，请检查补丁")
+              for path, marks in {
+                  "src/platform/macos.mm": ["MacBeginOneX(", "MacSetRemoteOneX(", "MacEndOneX(", "usableOneX(", "chooseOneX(", "if (usableOneX(mode))"],
+                  "src/platform/macos.rs": ["fn begin_one_x(", "fn set_remote_one_x(", "fn end_one_x("],
+                  "src/server/connection.rs": ["crate::platform::begin_one_x();", "crate::platform::set_remote_one_x(", "if self.is_remote() && self.keyboard"],
+                  "src/server/display_service.rs": ["crate::platform::end_one_x();"],
+              }.items():
+                  if any(mark not in (src / path).read_text() for mark in marks):
+                      raise ValueError("没有找到必要的 1× 模式切换或恢复代码，请检查 " + path)
+              refreshed = report / f"macos-1x-{tag}.patch"
+              run("diff", "--cached", "--full-index", "--binary", "HEAD", save=refreshed)
+              run("apply", "--reverse", "--check", "--index", str(refreshed))
+              note(f"**补丁通过**　{method}，共修改 {len(files)} 个文件。已导出 {refreshed.name}。")
+
+          def build_settings():
+              main = (src / ".github/workflows/flutter-build.yml").read_text()
+              bridge = (src / ".github/workflows/bridge.yml").read_text()
+              def read(text, key, pat=r"[0-9]+(?:\.[0-9]+){1,2}"):
+                  m = re.search(r"(?m)^  " + key + r""":\s*["']?(""" + pat + r""")["']?(?:\s|$)""", text)
+                  if not m:
+                      raise ValueError("官方构建配置变化，需更新工作流中的 " + key)
+                  return m.group(1)
+              d = dict(flutter=read(main, "FLUTTER_MACOS_ARM_VERSION"),
+                       rust=read(main, "MAC_RUST_VERSION"), vcpkg=read(main, "VCPKG_COMMIT_ID", "[a-f0-9]{40}"),
+                       expand=read(bridge, "CARGO_EXPAND_VERSION"), frb=read(bridge, "FLUTTER_RUST_BRIDGE_VERSION"),
+                       bridge_rust=read(bridge, "RUST_VERSION"))
+              floor = re.search(r'MIN_MACOS_VERSION="([0-9]+\.[0-9]+)"', main)
+              if not floor:
+                  raise ValueError("需核对官方 macOS 部署版本")
+              d["floor"] = floor.group(1)
+              minor = d["flutter"].rsplit(".", 1)[0]
+              script = f".github/patches/apply_flutter_{minor}_source_patches.sh"
+              if not (src / script).is_file() or d["flutter"] not in bridge:
+                  raise ValueError("官方 Flutter 桥接或补丁步骤已变，请核对两份官方构建工作流")
+              d["flutter_patch"] = script
+              note(f"**构建环境**　Flutter {d['flutter']} · Rust {d['rust']} · macOS {d['floor']}+。")
+              return d
+
+          def main():
+              note("## RustDesk macOS 1× 兼容性报告")
+              tag = resolve()
+              base, label = choose_patch(tag)
+              note(f"目标版本 {tag}，使用 {label}，基于 {base}。")
+              src.mkdir()
+              run("init", "-q")
+              sha = fetch(tag)
+              note(f"[官方源码 {sha[:12]}](https://github.com/rustdesk/rustdesk/commit/{sha})")
+              run("checkout", "--quiet", "--detach", sha)
+              apply_patch(tag, sha, base)
+              settings = build_settings()
+              with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                  for k, v in dict(tag=tag, sha=sha, **settings).items():
+                      print(f"{k}={v}", file=out)
+              note("源码检查完成。只有完整构建成功后才会生成 DMG。")
+
+          # A list keeps the patch readable and preserves tabs and end-of-line whitespace in web editors.
+          BUILTIN = json.loads(os.environ["PATCH_LINES"])
+
+          try:
+              main()
+          except Exception as e:
+              note("**已停止**　" + str(e))
+              sys.exit(1)
+          PY
+      - name: 保存兼容性报告与补丁
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: patch-report
+          path: patch-report/
+          retention-days: 14
+          if-no-files-found: warn
+
+  bridge:
+    name: 生成 Flutter 桥接文件
+    needs: check
+    if: ${{ !inputs.check_only }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          repository: rustdesk/rustdesk
+          ref: ${{ needs.check.outputs.sha }}
+          submodules: recursive
+          persist-credentials: false
+      - name: 准备 GitHub Linux 编译环境
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake libclang-dev libgtk-3-dev llvm-dev nasm ninja-build pkg-config
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: ${{ needs.check.outputs.bridge_rust }}
+          components: rustfmt
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          channel: stable
+          flutter-version: ${{ needs.check.outputs.flutter }}
+      - name: 生成 Dart 与 Rust 接口
+        env:
+          EXPAND: ${{ needs.check.outputs.expand }}
+          BRIDGE: ${{ needs.check.outputs.frb }}
+          SOURCE_PATCH: ${{ needs.check.outputs.flutter_patch }}
+        run: |
+          cargo install cargo-expand --locked --version "$EXPAND"
+          cargo install flutter_rust_bridge_codegen --locked --version "$BRIDGE" --features uuid
+          bash "$SOURCE_PATCH"
+          (cd flutter && flutter pub get --enforce-lockfile)
+          "$HOME/.cargo/bin/flutter_rust_bridge_codegen" --rust-input ./src/flutter_ffi.rs \
+            --dart-output ./flutter/lib/generated_bridge.dart --c-output ./flutter/macos/Runner/bridge_generated.h
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: bindings
+          retention-days: 2
+          if-no-files-found: error
+          path: |
+            src/bridge_generated.rs
+            src/bridge_generated.io.rs
+            flutter/lib/generated_bridge.dart
+            flutter/lib/generated_bridge.freezed.dart
+            flutter/macos/Runner/bridge_generated.h
+
+  mac:
+    name: 编译 Apple Silicon 安装镜像
+    needs: [check, bridge]
+    runs-on: macos-26
+    timeout-minutes: 210
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+      SOURCE: ${{ needs.check.outputs.sha }}
+      VCPKG_BINARY_SOURCES: clear
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          repository: rustdesk/rustdesk
+          ref: ${{ needs.check.outputs.sha }}
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: patch-report
+          path: ${{ runner.temp }}/patch-report
+      - name: 重放已通过检查的补丁
+        run: |
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          patchfile="$RUNNER_TEMP/patch-report/macos-1x-$TAG.patch"
+          git apply --check "$patchfile"
+          git apply "$patchfile"
+          git diff --check
+          clang++ -std=c++17 -Wno-deprecated-declarations -fsyntax-only src/platform/macos.mm
+      - name: 准备 GitHub macOS 编译环境
+        run: |
+          brew install gnu-sed
+          command -v pkg-config || brew install pkg-config
+          curl -fsSL --retry 3 https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/macosx/nasm-2.16.03-macosx.zip -o nasm.zip
+          echo "0d29bcd8a5fc617333f4549c7c1f93d1866a4a0915c40359e0a8585bb1a5aa75  nasm.zip" | shasum -a 256 -c -
+          unzip -q nasm.zip
+          echo "$PWD/nasm-2.16.03" >> "$GITHUB_PATH"
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          channel: stable
+          flutter-version: ${{ needs.check.outputs.flutter }}
+      - name: 同步 Flutter 项目和依赖锁文件
+        env:
+          SOURCE_PATCH: ${{ needs.check.outputs.flutter_patch }}
+        run: |
+          flutter config --no-enable-swift-package-manager
+          export PATH="$(brew --prefix gnu-sed)/libexec/gnubin:$PATH"
+          sed -i 's/_setFramesEnabledState(false);/\/\/_setFramesEnabledState(false);/g' \
+            "$(dirname "$(command -v flutter)")/../packages/flutter/lib/src/scheduler/binding.dart"
+          bash "$SOURCE_PATCH"
+          (cd flutter && flutter pub get --enforce-lockfile)
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: ${{ needs.check.outputs.rust }}
+          components: rustfmt
+          targets: aarch64-apple-darwin
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: bindings
+          path: .
+      - uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
+        with:
+          vcpkgGitCommitId: ${{ needs.check.outputs.vcpkg }}
+          doNotCache: true
+      - name: 编译原生依赖
+        run: '"$VCPKG_ROOT/vcpkg" install --x-install-root="$VCPKG_ROOT/installed"'
+      - name: 编译 1× 版 RustDesk
+        env:
+          MACOSX_DEPLOYMENT_TARGET: ${{ needs.check.outputs.floor }}
+        run: |
+          gsed -i -E "s/MACOSX_DEPLOYMENT_TARGET=[0-9.]+/MACOSX_DEPLOYMENT_TARGET=$MACOSX_DEPLOYMENT_TARGET/g" build.py
+          gsed -i "s/platform :osx, '.*'/platform :osx, '$MACOSX_DEPLOYMENT_TARGET'/" flutter/macos/Podfile
+          gsed -i -E "s/osx_minimum_system_version = \"[0-9.]+\"/osx_minimum_system_version = \"$MACOSX_DEPLOYMENT_TARGET\"/" Cargo.toml
+          gsed -i -E "s/MACOSX_DEPLOYMENT_TARGET = [0-9.]+;/MACOSX_DEPLOYMENT_TARGET = $MACOSX_DEPLOYMENT_TARGET;/g" \
+            flutter/macos/Runner.xcodeproj/project.pbxproj
+          git apply --reverse --check "$RUNNER_TEMP/patch-report/macos-1x-$TAG.patch"
+          python3 build.py --flutter --hwcodec --unix-file-copy-paste --screencapturekit
+      - name: 本地测试签名、验证版本并生成 DMG
+        shell: bash
+        run: |
+          app=flutter/build/macos/Build/Products/Release/RustDesk.app
+          test -x "$app/Contents/MacOS/RustDesk"
+          test -x "$app/Contents/MacOS/service"
+          bash .github/scripts/sign-macos-app.sh "$app" - flutter/macos/Runner/Release.entitlements
+          codesign --verify --deep --strict "$app"
+          version="$("$app/Contents/MacOS/RustDesk" --version)"
+          test "$version" = "$TAG"
+          pkg="RustDesk-$TAG-1x-arm64.dmg"
+          staging="$(mktemp -d)"
+          ditto "$app" "$staging/RustDesk.app"
+          ln -s /Applications "$staging/Applications"
+          hdiutil create -quiet -format UDZO -volname "RustDesk $TAG 1x" -srcfolder "$staging" "$pkg"
+          hdiutil verify "$pkg"
+          shasum -a 256 "$pkg" > "$pkg.sha256"
+          printf '### 构建成功\n\n请在 Artifacts 下载 **RustDesk-%s-1x-arm64**。这是个人临时签名版本，未经 Apple 公证。\n\n' "$TAG" >> "$GITHUB_STEP_SUMMARY"
+          cat "$pkg.sha256" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: RustDesk-${{ needs.check.outputs.tag }}-1x-arm64
+          path: |
+            RustDesk-${{ needs.check.outputs.tag }}-1x-arm64.dmg
+            RustDesk-${{ needs.check.outputs.tag }}-1x-arm64.dmg.sha256
+          retention-days: 14
+          if-no-files-found: error
+          compression-level: 0
